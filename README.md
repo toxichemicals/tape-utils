@@ -1,0 +1,78 @@
+# tapepack
+
+Package builder for the [tape](https://github.com/) package manager. Reads `build.me`
+in the current directory, builds, bundles shared libraries, and produces
+`<dirname>.tar.zst` (a BoxD package).
+
+## Usage
+
+```
+tapepack                       # build locally
+tapepack --deploy user@host -p 2222   # build on a remote host over ssh/rsync
+tapepack --skip-deps           # don't verify dependencies
+tapepack -f other.me           # alternate build file
+```
+
+## build.me
+
+```
+exec=inline            # or a shell command
+final=dist             # directory that becomes the package root
+dep-on-pkg-apt=libssl-dev zlib1g-dev
+dep-on-pkg-pacman=openssl zlib
+dep-on-command=cargo make
+
+inscript {
+  make DESTDIR=dist install
+}
+```
+
+- `dep-on-pkg-apt` is checked (via `dpkg-query`) only on hosts that have dpkg.
+- `dep-on-pkg-pacman` is checked (via `pacman -Qi`) only on hosts that have pacman.
+- `dep-on-command` is checked everywhere (`command -v`).
+- All three accept space- or comma-separated lists and may be repeated.
+- With `--deploy`, checks run on the remote build host.
+- Missing dependencies abort the build before anything runs.
+
+## Windows
+
+tapepack produces Linux packages and shells out to `sh`, `tar --zstd`, `ldd` (and `rsync`/`ssh` for
+`--deploy`), so it has to run on Linux. CI does not build for Windows. Windows builders should use WSL2:
+
+1. In an admin PowerShell: `wsl --install -d Ubuntu`, then reboot and open the Ubuntu shell.
+2. Install the toolchain inside WSL:
+   ```
+   sudo apt update && sudo apt install -y build-essential curl zstd tar rsync openssh-client
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source ~/.cargo/env
+   ```
+3. Clone the repo **inside the WSL filesystem** (e.g. `~/tapepack`, not `/mnt/c/...`; it is much faster
+   and keeps Unix permissions intact).
+4. `cargo build --release`, then use `target/release/tapepack`, or run `scripts/package.sh deb|boxd`.
+
+A native Windows `cargo build` of the binary itself may compile, but it can't run builds
+(no `ldd`, `tar --zstd`, or POSIX `sh`), so it isn't supported. Alternatively, use `tapepack --deploy user@linuxhost`
+from any environment that has `ssh` and `rsync`, which builds on a remote Linux machine.
+
+## CI/CD
+
+`.github/workflows/build.yml` runs on pushes to `main`, pull requests, and `v*` tags:
+
+- `test`: `cargo test`
+- `ubuntu-deb`: `.deb` via `scripts/package.sh deb`
+- `arch`: Arch package via `makepkg` in an `archlinux:base-devel` container
+- `boxd`: BoxD `.tar.zst`, built by tapepack itself from `build.me`
+- `release` (tags only): attaches all three artifacts to a GitHub Release
+
+To cut a release: bump `version` in `Cargo.toml` and `packaging/arch/PKGBUILD`, then `git tag v0.2.1 && git push --tags`.
+
+## Building tapepack's own packages
+
+```
+scripts/package.sh boxd   # BoxD .tar.zst, built by tapepack itself via build.me
+scripts/package.sh deb    # Debian .deb
+scripts/package.sh arch   # Arch package (needs makepkg)
+scripts/package.sh all
+```
+
+Output lands in `out/`. Install the BoxD package with `tape -l out/tapepack-*-boxd.tar.zst`.
