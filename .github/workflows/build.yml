@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: cargo test
 
   ubuntu-deb:
     name: Debian/Ubuntu .deb
@@ -26,6 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package.sh deb
@@ -45,6 +48,9 @@ jobs:
       - name: Install toolchain
         run: pacman -Syu --noconfirm rust git zstd
       - uses: actions/checkout@v4
+      - name: Set version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
       # makepkg refuses to run as root
       - name: Build with makepkg
         run: |
@@ -64,6 +70,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install zstd
@@ -76,8 +85,10 @@ jobs:
           path: out/*-boxd.tar.zst
           if-no-files-found: error
 
+  # Runs only when a v* tag is pushed: creates the GitHub Release for that tag
+  # and attaches the packages compiled from the tagged commit.
   release:
-    name: Publish release
+    name: Create release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [ubuntu-deb, arch, boxd]
     runs-on: ubuntu-latest
@@ -88,7 +99,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Checksums
+        run: cd artifacts && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }}
           files: artifacts/*
           generate_release_notes: true

@@ -1,0 +1,16 @@
+# tapepack packaged with itself: run `tapepack` in this directory to get tapepack.tar.zst (BoxD)
+name=tapepack
+exec=inline
+final=dist
+dep-on-command=cargo
+dep-on-command=cc
+dep-on-command=tar
+dep-on-command=zstd
+
+inscript {
+  set -e
+  cargo build --release
+  rm -rf dist
+  mkdir -p dist/usr/bin
+  install -m755 target/release/tapepack dist/usr/bin/tapepack
+}
