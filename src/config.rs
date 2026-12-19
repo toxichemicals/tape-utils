@@ -11,6 +11,8 @@ use std::fs;
 ///   inscript { ... }
 #[derive(Debug, Clone)]
 pub struct BuildConfig {
+    /// Optional package name override (`name=`); defaults to the directory name.
+    pub name: Option<String>,
     pub exec_val: String,
     pub final_val: String,
     pub script_content: String,
@@ -22,6 +24,7 @@ pub struct BuildConfig {
 impl Default for BuildConfig {
     fn default() -> Self {
         BuildConfig {
+            name: None,
             exec_val: "inline".into(),
             final_val: "dist".into(),
             script_content: String::new(),
@@ -66,7 +69,12 @@ impl BuildConfig {
                 continue;
             }
 
-            if let Some(v) = stripped.strip_prefix("exec=") {
+            if let Some(v) = stripped.strip_prefix("name=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    cfg.name = Some(v.to_string());
+                }
+            } else if let Some(v) = stripped.strip_prefix("exec=") {
                 cfg.exec_val = v.trim().to_string();
             } else if let Some(v) = stripped.strip_prefix("final=") {
                 cfg.final_val = v.trim().to_string();
