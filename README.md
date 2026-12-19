@@ -10,12 +10,14 @@ in the current directory, builds, bundles shared libraries, and produces
 tapepack                       # build locally
 tapepack --deploy user@host -p 2222   # build on a remote host over ssh/rsync
 tapepack --skip-deps           # don't verify dependencies
+tapepack -y                    # auto-install missing apt/pacman packages
 tapepack -f other.me           # alternate build file
 ```
 
 ## build.me
 
 ```
+name=mypkg             # optional; defaults to the directory name
 exec=inline            # or a shell command
 final=dist             # directory that becomes the package root
 dep-on-pkg-apt=libssl-dev zlib1g-dev
@@ -32,7 +34,10 @@ inscript {
 - `dep-on-command` is checked everywhere (`command -v`).
 - All three accept space- or comma-separated lists and may be repeated.
 - With `--deploy`, checks run on the remote build host.
-- Missing dependencies abort the build before anything runs.
+- If apt/pacman packages are missing, tapepack offers to install them (`sudo apt-get install` / `sudo pacman -S`),
+  on the build host when using `--deploy`, then re-checks. `-y/--yes` installs without asking, `--no-install` never offers.
+  Missing *commands* can't be installed directly, so list the package that provides them in `dep-on-pkg-*`.
+- Anything still missing aborts the build before it runs.
 
 ## Windows
 
@@ -62,9 +67,10 @@ from any environment that has `ssh` and `rsync`, which builds on a remote Linux 
 - `ubuntu-deb`: `.deb` via `scripts/package.sh deb`
 - `arch`: Arch package via `makepkg` in an `archlinux:base-devel` container
 - `boxd`: BoxD `.tar.zst`, built by tapepack itself from `build.me`
-- `release` (tags only): attaches all three artifacts to a GitHub Release
+- `release` (tags only): creates the GitHub Release for the tag and uploads the three packages plus `SHA256SUMS`
 
-To cut a release: bump `version` in `Cargo.toml` and `packaging/arch/PKGBUILD`, then `git tag v0.2.1 && git push --tags`.
+To cut a release, just tag and push: `git tag v0.2.1 && git push --tags`. CI stamps the tag's version
+into `Cargo.toml` and the PKGBUILD (`scripts/set-version.sh`) before building, so package versions always match the tag.
 
 ## Building tapepack's own packages
 

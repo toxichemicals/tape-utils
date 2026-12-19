@@ -24,10 +24,13 @@ Options:
   -p, --port PORT     SSH port for --deploy
   -f, --file FILE     Build file to use (default: build.me)
       --skip-deps     Do not verify dependencies from build.me
+  -y, --yes           Install missing apt/pacman packages without asking
+      --no-install    Never offer to install missing packages
   -V, --version       Show version
   -h, --help          Show this help
 
 build.me directives:
+  name=<pkg>                 package name (default: current directory name)
   exec=<cmd|inline>          build command (inline = use the inscript block)
   final=<dir>                directory that becomes the package root (default: dist)
   dep-on-pkg-apt=<pkgs>      required apt/dpkg packages (checked on Debian-family hosts)
@@ -41,10 +44,11 @@ struct Args {
     port: Option<String>,
     file: String,
     skip_deps: bool,
+    install: deps::InstallMode,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { deploy: None, port: None, file: "build.me".into(), skip_deps: false };
+    let mut a = Args { deploy: None, port: None, file: "build.me".into(), skip_deps: false, install: deps::InstallMode::Ask };
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
@@ -62,6 +66,8 @@ fn parse_args() -> Args {
             "-p" | "--port" => a.port = Some(value("--port")),
             "-f" | "--file" => a.file = value("--file"),
             "--skip-deps" => a.skip_deps = true,
+            "-y" | "--yes" => a.install = deps::InstallMode::Yes,
+            "--no-install" => a.install = deps::InstallMode::No,
             "-V" | "--version" => {
                 println!("tapepack {}", VERSION);
                 exit(0)
@@ -81,14 +87,17 @@ fn parse_args() -> Args {
 
 fn run(args: &Args) -> Result<(), String> {
     let current = env::current_dir().map_err(|e| e.to_string())?;
-    let pkg_name = current
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("cannot determine package name from current directory")?
-        .to_string();
-
     println!("==> Parsing {} configuration...", args.file);
     let cfg = BuildConfig::parse_file(&args.file)?;
+
+    let pkg_name = match &cfg.name {
+        Some(n) => n.clone(),
+        None => current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("cannot determine package name from current directory")?
+            .to_string(),
+    };
 
     if !args.skip_deps && deps::has_deps(&cfg) {
         let target = match &args.deploy {
@@ -97,7 +106,7 @@ fn run(args: &Args) -> Result<(), String> {
         };
         println!("==> Checking build dependencies on {}...", target);
         let remote = args.deploy.as_deref().map(|h| (h, args.port.as_deref()));
-        deps::verify(&cfg, remote)?;
+        deps::verify(&cfg, remote, args.install)?;
     }
 
     let exec_command = if cfg.exec_val == "inline" {
