@@ -26,6 +26,7 @@ Options:
       --skip-deps     Do not verify dependencies from build.me
   -y, --yes           Install missing apt/pacman packages without asking
       --no-install    Never offer to install missing packages
+  -t, --tty           Allocate a terminal for the remote build (lets sudo ask for a password)
   -V, --version       Show version
   -h, --help          Show this help
 
@@ -45,10 +46,11 @@ struct Args {
     file: String,
     skip_deps: bool,
     install: deps::InstallMode,
+    tty: bool,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { deploy: None, port: None, file: "build.me".into(), skip_deps: false, install: deps::InstallMode::Ask };
+    let mut a = Args { deploy: None, port: None, file: "build.me".into(), skip_deps: false, install: deps::InstallMode::Ask, tty: false };
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
@@ -68,6 +70,7 @@ fn parse_args() -> Args {
             "--skip-deps" => a.skip_deps = true,
             "-y" | "--yes" => a.install = deps::InstallMode::Yes,
             "--no-install" => a.install = deps::InstallMode::No,
+            "-t" | "--tty" => a.tty = true,
             "-V" | "--version" => {
                 println!("tapepack {}", VERSION);
                 exit(0)
@@ -188,7 +191,8 @@ fn deploy_build(
 
     println!("==> [3/5] Executing remote build...");
     let remote_build = format!("cd {} && {}", remote_path, exec_command);
-    run_cmd(&format!("ssh {} {} {}", port_ssh, host, shell_quote(&remote_build)))?;
+    let tty = if args.tty { "-t" } else { "" };
+    run_cmd(&format!("ssh {} {} {} {}", tty, port_ssh, host, shell_quote(&remote_build)))?;
 
     println!("==> [4/5] Auto-bundling shared library dependencies remotely...");
     fs::write(BUNDLE_SCRIPT, bundle::REMOTE_BUNDLE_SCRIPT.replace("@FINAL@", &cfg.final_val))

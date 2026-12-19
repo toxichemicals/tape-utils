@@ -10,6 +10,7 @@ in the current directory, builds, bundles shared libraries, and produces
 tapepack                       # build locally
 tapepack --deploy user@host -p 2222   # build on a remote host over ssh/rsync
 tapepack --skip-deps           # don't verify dependencies
+tapepack -t                    # remote build with a terminal, so sudo on the builder can prompt
 tapepack -y                    # auto-install missing apt/pacman packages
 tapepack -f other.me           # alternate build file
 ```
