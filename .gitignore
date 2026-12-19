@@ -1,2 +1,5 @@
-target/
 /target
+/dist
+/out
+.tape_*.sh
+*.tar.zst
