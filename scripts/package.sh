@@ -41,7 +41,10 @@ pkg_boxd() {
   local tp="tapepack"
   command -v tapepack >/dev/null || tp="$ROOT/target/release/tapepack"
   "$tp"
-  mv -f tapepack.tar.zst "out/tapepack-${VERSION}-boxd.tar.zst"
+  # build.me sets name=tapepack; fall back to the directory name if name= isn't honoured
+  local produced="tapepack.tar.zst"
+  [ -f "$produced" ] || produced="$(basename "$ROOT").tar.zst"
+  mv -f "$produced" "out/tapepack-${VERSION}-boxd.tar.zst"
   rm -rf dist
 }
 
