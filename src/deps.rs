@@ -95,10 +95,9 @@ fn ssh_cmd(host: &str, port: Option<&str>, tty: bool) -> Command {
     if tty {
         cmd.arg("-t");
     }
-    if let Some(p) = port {
-        cmd.arg("-p").arg(p);
-    }
-    cmd.arg(host);
+    // same options as the session code, so one login (e.g. a typed password) is shared
+    cmd.args(crate::session::ssh_base_args(port, false));
+    cmd.arg("--").arg(host);
     cmd
 }
 

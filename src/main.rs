@@ -1,14 +1,19 @@
 mod bundle;
 mod config;
 mod deps;
+mod session;
+mod tui;
 mod util;
 
 use config::BuildConfig;
+use session::{Outcome, Remote};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::io::IsTerminal;
+use std::iter::Peekable;
+use std::path::{Path, PathBuf};
 use std::process::exit;
-use util::{run_cmd, shell_quote};
+use util::{run_args, run_cmd, shell_quote};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXEC_SCRIPT: &str = ".tape_exec_script.sh";
@@ -20,15 +25,30 @@ const USAGE: &str = "Usage: tapepack [options]
 Builds the package described by ./build.me into <dirname>.tar.zst
 
 Options:
-  -d, --deploy HOST   Build on a remote SSH host (user@host)
+  -d, --deploy HOST   Build on a remote SSH host (user@host) in a detachable session
   -p, --port PORT     SSH port for --deploy
   -f, --file FILE     Build file to use (default: build.me)
       --skip-deps     Do not verify dependencies from build.me
   -y, --yes           Install missing apt/pacman packages without asking
       --no-install    Never offer to install missing packages
-  -t, --tty           Allocate a terminal for the remote build (lets sudo ask for a password)
   -V, --version       Show version
   -h, --help          Show this help
+
+Detachable deploys (--deploy):
+  The build runs on the host, not inside your ssh connection, and a TUI shows its output.
+  Press d to detach (the build keeps running, no bandwidth is used) and re-attach later.
+  Output and artifacts are stored on the host in ~/temp/tapepkg/sessions/<id>/.
+
+  -a, --attach [ID]   Re-attach to a session (ID, or 'latest' for this package; the default)
+      --list          List the sessions on the host
+      --fetch [ID]    Download a session's artifacts (default: latest) without opening the TUI
+      --cancel ID     Stop a running session
+  -o, --out DIR       Where downloaded artifacts go (default: current directory)
+      --no-fetch      Don't download the artifact automatically when a build finishes
+      --no-tui        Follow the build with plain output instead of the TUI
+      --full-log      When attaching, replay the whole log (default: the last 512 KiB)
+      --foreground    Old behaviour: build inside the ssh connection (no session, no detach)
+  -t, --tty           Like --foreground, with a terminal so sudo on the builder can prompt
 
 build.me directives:
   name=<pkg>                 package name (default: current directory name)
@@ -47,48 +67,201 @@ struct Args {
     skip_deps: bool,
     install: deps::InstallMode,
     tty: bool,
+    foreground: bool,
+    no_tui: bool,
+    no_fetch: bool,
+    full_log: bool,
+    attach: Option<String>,
+    fetch: Option<String>,
+    cancel: Option<String>,
+    list: bool,
+    out: String,
+}
+
+/// Value for an option whose argument is optional: `--opt=v`, `--opt v`, or nothing.
+fn opt_value<I: Iterator<Item = String>>(inline: Option<String>, it: &mut Peekable<I>) -> Option<String> {
+    if inline.is_some() {
+        return inline;
+    }
+    match it.peek() {
+        Some(n) if !n.starts_with('-') => it.next(),
+        _ => None,
+    }
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { deploy: None, port: None, file: "build.me".into(), skip_deps: false, install: deps::InstallMode::Ask, tty: false };
-    let mut it = env::args().skip(1);
+    let mut a = Args {
+        deploy: None,
+        port: None,
+        file: "build.me".into(),
+        skip_deps: false,
+        install: deps::InstallMode::Ask,
+        tty: false,
+        foreground: false,
+        no_tui: false,
+        no_fetch: false,
+        full_log: false,
+        attach: None,
+        fetch: None,
+        cancel: None,
+        list: false,
+        out: ".".into(),
+    };
+    let mut it = env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
-        let mut value = |name: &str| -> String {
-            inline.clone().or_else(|| it.next()).unwrap_or_else(|| {
-                eprintln!("Error: {} requires a value", name);
-                exit(2)
-            })
-        };
         match key.as_str() {
-            "-d" | "--deploy" => a.deploy = Some(value("--deploy")),
-            "-p" | "--port" => a.port = Some(value("--port")),
-            "-f" | "--file" => a.file = value("--file"),
-            "--skip-deps" => a.skip_deps = true,
-            "-y" | "--yes" => a.install = deps::InstallMode::Yes,
-            "--no-install" => a.install = deps::InstallMode::No,
-            "-t" | "--tty" => a.tty = true,
-            "-V" | "--version" => {
-                println!("tapepack {}", VERSION);
-                exit(0)
-            }
-            "-h" | "--help" => {
-                print!("{}", USAGE);
-                exit(0)
-            }
-            other => {
-                eprintln!("Error: unknown option '{}'\n\n{}", other, USAGE);
-                exit(2)
+            "-a" | "--attach" => a.attach = Some(opt_value(inline, &mut it).unwrap_or_else(|| "latest".into())),
+            "--fetch" => a.fetch = Some(opt_value(inline, &mut it).unwrap_or_else(|| "latest".into())),
+            _ => {
+                let mut value = |name: &str| -> String {
+                    inline.clone().or_else(|| it.next()).unwrap_or_else(|| {
+                        eprintln!("Error: {} requires a value", name);
+                        exit(2)
+                    })
+                };
+                match key.as_str() {
+                    "-d" | "--deploy" => a.deploy = Some(value("--deploy")),
+                    "-p" | "--port" => a.port = Some(value("--port")),
+                    "-f" | "--file" => a.file = value("--file"),
+                    "-o" | "--out" => a.out = value("--out"),
+                    "--cancel" => a.cancel = Some(value("--cancel")),
+                    "--skip-deps" => a.skip_deps = true,
+                    "-y" | "--yes" => a.install = deps::InstallMode::Yes,
+                    "--no-install" => a.install = deps::InstallMode::No,
+                    "-t" | "--tty" => a.tty = true,
+                    "--foreground" => a.foreground = true,
+                    "--no-tui" => a.no_tui = true,
+                    "--no-fetch" => a.no_fetch = true,
+                    "--full-log" => a.full_log = true,
+                    "--list" => a.list = true,
+                    "-V" | "--version" => {
+                        println!("tapepack {}", VERSION);
+                        exit(0)
+                    }
+                    "-h" | "--help" => {
+                        print!("{}", USAGE);
+                        exit(0)
+                    }
+                    other => {
+                        eprintln!("Error: unknown option '{}'\n\n{}", other, USAGE);
+                        exit(2)
+                    }
+                }
             }
         }
     }
     a
 }
 
+fn remote_for(args: &Args) -> Result<Remote, String> {
+    let host = args.deploy.as_deref().ok_or("this option needs --deploy HOST (user@host)")?;
+    Remote::new(host, args.port.as_deref())
+}
+
+/// Package name for `latest` lookups: from ./build.me if there is one.
+fn local_pkg_hint(args: &Args) -> Option<String> {
+    let cfg = BuildConfig::parse_file(&args.file).ok()?;
+    cfg.name.or_else(|| {
+        env::current_dir().ok()?.file_name()?.to_str().map(|s| s.to_string())
+    })
+}
+
+fn is_session_command(args: &Args) -> bool {
+    args.list || args.attach.is_some() || args.fetch.is_some() || args.cancel.is_some()
+}
+
+fn session_command(args: &Args) -> Result<(), String> {
+    let remote = remote_for(args)?;
+    let hint = local_pkg_hint(args);
+
+    if args.list {
+        let list = remote.list()?;
+        if list.is_empty() {
+            println!("No sessions on {}.", remote.host);
+            return Ok(());
+        }
+        println!("{:<44} {:<20} {:<22} {}", "SESSION", "PACKAGE", "STARTED (UTC)", "STATE");
+        for s in list.iter().rev() {
+            println!("{:<44} {:<20} {:<22} {}", s.id, s.pkg, s.started, s.state);
+        }
+        return Ok(());
+    }
+    if let Some(id) = &args.cancel {
+        let id = remote.resolve(id, None)?;
+        println!("{}: {}", id, remote.cancel(&id)?);
+        return Ok(());
+    }
+    if let Some(which) = &args.fetch {
+        let id = remote.resolve(which, hint.as_deref())?;
+        println!("==> Downloading artifacts of {} to {}...", id, args.out);
+        println!("{}", remote.fetch(&id, Path::new(&args.out))?);
+        return Ok(());
+    }
+    if let Some(which) = &args.attach {
+        let id = remote.resolve(which, hint.as_deref())?;
+        return attach(args, &remote, &id, false);
+    }
+    Ok(())
+}
+
+/// Shows a session (TUI, or plain output when there is no terminal / `--no-tui`) and reports
+/// how it ended.
+fn attach(args: &Args, remote: &Remote, id: &str, auto_fetch: bool) -> Result<(), String> {
+    let out_dir = PathBuf::from(&args.out);
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let outcome = if args.no_tui || !interactive {
+        session::run_plain(remote, id, &out_dir, auto_fetch, args.full_log)?
+    } else {
+        tui::run(tui::Opts {
+            remote: remote.clone(),
+            id: id.to_string(),
+            out_dir: out_dir.clone(),
+            auto_fetch,
+            full_log: args.full_log,
+        })?
+    };
+    match outcome {
+        Outcome::Detached => {
+            println!("==> Detached from session {}. The build keeps running on {}.", id, remote.host);
+            println!("    Re-attach: {}", remote.reattach_cmd(id));
+            Ok(())
+        }
+        Outcome::Finished { state, downloaded, tail } => {
+            if state == "success" {
+                if downloaded {
+                    println!("==> Success! Artifact downloaded to {}", out_dir.display());
+                } else {
+                    println!("==> Build succeeded on {} (session {}).", remote.host, id);
+                    println!("    Download the artifact: tapepack {} --fetch {}", remote.flags(), id);
+                }
+                Ok(())
+            } else {
+                if !tail.is_empty() {
+                    println!("---- last output ----");
+                    for l in &tail {
+                        println!("{}", l);
+                    }
+                    println!("---------------------");
+                }
+                Err(format!(
+                    "remote build ended with state '{}'. The full log stays on the host: {}",
+                    state,
+                    remote.reattach_cmd(id)
+                ))
+            }
+        }
+    }
+}
+
 fn run(args: &Args) -> Result<(), String> {
+    if is_session_command(args) {
+        return session_command(args);
+    }
+
     let current = env::current_dir().map_err(|e| e.to_string())?;
     println!("==> Parsing {} configuration...", args.file);
     let cfg = BuildConfig::parse_file(&args.file)?;
@@ -102,14 +275,19 @@ fn run(args: &Args) -> Result<(), String> {
             .to_string(),
     };
 
+    let remote = match &args.deploy {
+        Some(_) => Some(remote_for(args)?),
+        None => None,
+    };
+
     if !args.skip_deps && deps::has_deps(&cfg) {
         let target = match &args.deploy {
             Some(h) => format!("remote host {}", h),
             None => "local host".to_string(),
         };
         println!("==> Checking build dependencies on {}...", target);
-        let remote = args.deploy.as_deref().map(|h| (h, args.port.as_deref()));
-        deps::verify(&cfg, remote, args.install)?;
+        let r = args.deploy.as_deref().map(|h| (h, args.port.as_deref()));
+        deps::verify(&cfg, r, args.install)?;
     }
 
     let exec_command = if cfg.exec_val == "inline" {
@@ -122,9 +300,15 @@ fn run(args: &Args) -> Result<(), String> {
         cfg.exec_val.clone()
     };
 
-    match &args.deploy {
-        Some(host) => deploy_build(args, host, &pkg_name, &cfg, &exec_command),
-        None => local_build(&current, &pkg_name, &cfg, &exec_command),
+    match (&args.deploy, &remote) {
+        (Some(host), Some(remote)) => {
+            if args.tty || args.foreground {
+                deploy_build(args, host, &pkg_name, &cfg, &exec_command)
+            } else {
+                deploy_detached(args, remote, &pkg_name, &cfg, &exec_command)
+            }
+        }
+        _ => local_build(&current, &pkg_name, &cfg, &exec_command),
     }
 }
 
@@ -165,6 +349,45 @@ fn local_build(
     Ok(())
 }
 
+/// Default `--deploy`: sync the sources, start the build as a detached session on the host,
+/// then watch it. Leaving the viewer never stops the build.
+fn deploy_detached(
+    args: &Args,
+    remote: &Remote,
+    pkg_name: &str,
+    cfg: &BuildConfig,
+    exec_command: &str,
+) -> Result<(), String> {
+    println!("==> [1/4] Preparing remote deployment path on {}...", remote.host);
+    remote.ensure_idle(pkg_name)?;
+    remote.mkdir_workdir(pkg_name)?;
+
+    println!("==> [2/4] Syncing package directory via rsync...");
+    run_args(
+        "rsync",
+        &[
+            "-avz".into(),
+            "-e".into(),
+            remote.rsh(),
+            "--exclude".into(),
+            ".git".into(),
+            "--exclude".into(),
+            "target".into(),
+            "./".into(),
+            format!("{}:{}/", remote.host, session::remote_workdir_rel(pkg_name)),
+        ],
+    )?;
+
+    println!("==> [3/4] Starting the build as a detachable session...");
+    let id = remote.start(pkg_name, &cfg.final_val, exec_command)?;
+    println!("    Session: {}", id);
+    println!("    (d detaches without stopping the build; re-attach with: {})", remote.reattach_cmd(&id));
+
+    println!("==> [4/4] Attaching...");
+    attach(args, remote, &id, !args.no_fetch)
+}
+
+/// Old behaviour (`--foreground` / `-t`): everything runs inside the ssh connection.
 fn deploy_build(
     args: &Args,
     host: &str,
