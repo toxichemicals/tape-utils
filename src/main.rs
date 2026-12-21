@@ -60,6 +60,13 @@ Remote cache (tapepack-daemon):
       --no-daemon                 Don't use the daemon (needs no python3 on the host)
   -t, --tty           Like --foreground, with a terminal so sudo on the builder can prompt
 
+sudo on the builder (detached --deploy builds have no terminal):
+  A plain `sudo` in your build script asks through the viewer: a password box opens in the TUI
+  (Enter sends, Esc refuses). Tick remember (Tab) or press P at any time to turn on auto-pass:
+  the daemon on the host then answers later prompts from memory (never written to disk, forgotten
+  after 30 idle minutes, on --clear-remote-daemon, or when you press P again). Scripts can test
+  for $TAPEPACK_ASKPASS=1. Auto-pass needs the daemon (not --no-daemon).
+
 build.me directives:
   name=<pkg>                 package name (default: current directory name)
   exec=<cmd|inline>          build command (inline = use the inscript block)

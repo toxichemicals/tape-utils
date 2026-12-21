@@ -11,6 +11,7 @@ tapepack                       # build locally
 tapepack --deploy user@host -p 2222   # build on a remote host over ssh/rsync
 tapepack --skip-deps           # don't verify dependencies
 tapepack -t                    # remote build with a terminal, so sudo on the builder can prompt
+# detached `-d` builds ask for sudo passwords inside the TUI; P = auto-pass (see "sudo on the builder")
 tapepack -y                    # auto-install missing apt/pacman packages
 tapepack -f other.me           # alternate build file
 ```
@@ -83,3 +84,18 @@ scripts/package.sh all
 ```
 
 Output lands in `out/`. Install the BoxD package with `tape -l out/tapepack-*-boxd.tar.zst`.
+
+## sudo on the builder
+
+A detached `--deploy` build has no terminal, so tapepack runs it with `SUDO_ASKPASS` and puts a tiny
+`sudo` shim (adds `-A`) first in `PATH`. When a build script calls `sudo`, the TUI opens a password
+box (masked; Enter sends, Esc refuses). The password travels over your ssh connection on stdin, lands
+in a `0600` file that sudo's helper reads and deletes immediately.
+
+- **P** (any time, outside the box) turns auto-pass on/off. While on, `tapepack-daemon` on the host
+  keeps the password **in memory only** (never on disk) and answers later prompts itself. In the box,
+  **Tab** ("remember") does the same after you type it once.
+- A refused password is forgotten and asked again, so a wrong one never loops.
+- The memory copy is dropped after 30 idle minutes, on `--clear-remote-daemon`, or when you press P off.
+- Auto-pass needs the daemon (don't use `--no-daemon`). `build.me` scripts can check `TAPEPACK_ASKPASS=1`.
+- Without the TUI (`--no-tui`), the prompt appears on your terminal instead.

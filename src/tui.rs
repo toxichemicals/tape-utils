@@ -7,7 +7,8 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::layout::Rect;
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -178,6 +179,11 @@ enum Action {
     Reconnect,
     Cancel,
     Download,
+    /// Send `App::pending_pw` to the host (taken, and wiped, by the event loop).
+    SendPw,
+    /// Refuse the pending sudo prompt.
+    DenyPw,
+    SetAuto(bool),
 }
 
 struct App {
@@ -203,6 +209,17 @@ struct App {
     lost_at: Option<Instant>,
     retries: u32,
     last_diag: String,
+    /// sudo prompt the build is waiting on, while the password dialog is open.
+    ask: Option<String>,
+    /// What has been typed so far. Never rendered, only its length.
+    input: String,
+    /// Handed to the event loop by `Action::SendPw`.
+    pending_pw: Option<String>,
+    /// Auto-pass: the daemon on the host answers sudo from memory.
+    auto: bool,
+    /// "remember this password for auto-pass" checkbox of the dialog.
+    remember: bool,
+    confirm_auto: bool,
 }
 
 impl App {
@@ -230,7 +247,21 @@ impl App {
             lost_at: None,
             retries: 0,
             last_diag: String::new(),
+            ask: None,
+            input: String::new(),
+            pending_pw: None,
+            auto: false,
+            remember: false,
+            confirm_auto: false,
         }
+    }
+
+    /// Overwrites the typed password before dropping it.
+    fn wipe_input(&mut self) {
+        let n = self.input.len();
+        self.input.clear();
+        self.input.extend(std::iter::repeat('\0').take(n));
+        self.input.clear();
     }
 
     fn note(&mut self, s: impl Into<String>) {
@@ -261,6 +292,27 @@ impl App {
                 }
                 return;
             }
+            Msg::PwDone(r) => {
+                match r {
+                    Ok(s) => self.note(format!("sudo password {}.", s)),
+                    Err(e) => self.note(format!("Password not delivered: {}", e)),
+                }
+                return;
+            }
+            Msg::AutoDone(r) => {
+                match r {
+                    Ok(on) => {
+                        self.auto = on;
+                        self.note(if on {
+                            "Auto-pass ON: the host daemon answers sudo from memory (first time you are asked once)."
+                        } else {
+                            "Auto-pass OFF: the daemon forgot the password."
+                        });
+                    }
+                    Err(e) => self.note(format!("Auto-pass: {}", e)),
+                }
+                return;
+            }
             _ => {}
         }
         if gen != self.gen {
@@ -288,6 +340,18 @@ impl App {
                 self.done = true;
                 self.conn = Conn::Closed;
             }
+            Msg::Ask(p) => {
+                self.conn = Conn::Connected;
+                self.wipe_input();
+                self.confirm_auto = false;
+                self.remember = self.auto;
+                self.ask = Some(p);
+            }
+            Msg::AskEnd => {
+                self.ask = None;
+                self.wipe_input();
+            }
+            Msg::Auto(on) => self.auto = on,
             Msg::Diag(d) => self.last_diag = d,
             Msg::Closed => {
                 if !self.done {
@@ -310,6 +374,53 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Action {
+        // the sudo dialog owns the keyboard: everything typed is the password (only Ctrl-C detaches)
+        if self.ask.is_some() {
+            return match code {
+                KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => Action::Detach,
+                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+                    self.wipe_input();
+                    Action::None
+                }
+                KeyCode::Enter => {
+                    self.ask = None;
+                    if self.input.is_empty() {
+                        Action::DenyPw
+                    } else {
+                        self.pending_pw = Some(std::mem::take(&mut self.input));
+                        Action::SendPw
+                    }
+                }
+                KeyCode::Esc => {
+                    self.ask = None;
+                    self.wipe_input();
+                    self.note("Refused the sudo prompt; the build will see it fail.");
+                    Action::DenyPw
+                }
+                KeyCode::Tab => {
+                    self.remember = !self.remember;
+                    Action::None
+                }
+                KeyCode::Backspace => {
+                    self.input.pop();
+                    Action::None
+                }
+                KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+                    self.input.push(c);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
+        if self.confirm_auto {
+            self.confirm_auto = false;
+            return if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                Action::SetAuto(true)
+            } else {
+                self.note("Auto-pass not enabled.");
+                Action::None
+            };
+        }
         if self.confirm_cancel {
             self.confirm_cancel = false;
             return if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -325,6 +436,17 @@ impl App {
         match code {
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => Action::Detach,
             KeyCode::Char('d') | KeyCode::Char('q') | KeyCode::Esc => Action::Detach,
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if self.auto {
+                    Action::SetAuto(false)
+                } else if self.done {
+                    self.note("The build has finished; nothing will ask for sudo any more.");
+                    Action::None
+                } else {
+                    self.confirm_auto = true;
+                    Action::None
+                }
+            }
             KeyCode::Char('x') => {
                 if self.running() {
                     self.confirm_cancel = true;
@@ -450,6 +572,11 @@ impl App {
                 Span::styled(format!("● {}", self.state), self.state_style()),
                 Span::raw("   "),
                 conn,
+                if self.auto {
+                    Span::styled("   sudo auto-pass: ON", Style::new().fg(Color::Yellow))
+                } else {
+                    Span::raw("")
+                },
             ]),
             Line::from(Span::styled(
                 format!(
@@ -508,7 +635,12 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
 
         // footer
-        let msg = if self.confirm_cancel {
+        let msg = if self.confirm_auto {
+            Span::styled(
+                " Let the host daemon type your sudo password automatically for this build? It is kept in memory only. (y/n) ",
+                Style::new().fg(Color::Black).bg(Color::Yellow),
+            )
+        } else if self.confirm_cancel {
             Span::styled(" Cancel the build on the host? (y/n) ", Style::new().fg(Color::Black).bg(Color::Yellow))
         } else if let Some((n, _)) = &self.note {
             Span::styled(format!(" {}", n), Style::new().fg(Color::Cyan))
@@ -522,12 +654,37 @@ impl App {
         let keys = if self.done {
             " s download   ↑/↓ PgUp/PgDn scroll   End follow   q quit"
         } else {
-            " d detach (build keeps running)   x cancel build   s download   ↑/↓ PgUp/PgDn scroll   End follow"
+            " d detach   x cancel build   P sudo auto-pass   s download   ↑/↓ PgUp/PgDn scroll   End follow"
         };
         f.render_widget(
             Paragraph::new(vec![Line::from(msg), Line::from(Span::styled(keys, Style::new().fg(Color::DarkGray)))]),
             foot,
         );
+
+        if let Some(prompt) = &self.ask {
+            let area = f.area();
+            let w = area.width.min(64);
+            let h = 8u16.min(area.height);
+            let r = Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
+            f.render_widget(Clear, r);
+            let block = Block::bordered()
+                .title(" sudo password needed ")
+                .border_style(Style::new().fg(Color::Yellow));
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let dots = "•".repeat(self.input.chars().count().min(inner.width.saturating_sub(4) as usize));
+            let lines = vec![
+                Line::from(Span::styled(prompt.clone(), Style::new().add_modifier(Modifier::BOLD))),
+                Line::from(vec![Span::raw("> "), Span::styled(dots, Style::new().fg(Color::Cyan)), Span::styled("▏", Style::new().fg(Color::Cyan))]),
+                Line::from(""),
+                Line::from(Span::raw(format!(
+                    "[{}] remember for auto-pass (Tab)",
+                    if self.remember { "x" } else { " " }
+                ))),
+                Line::from(Span::styled("Enter send   Esc refuse   Ctrl-U clear", Style::new().fg(Color::DarkGray))),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
     }
 }
 
@@ -623,6 +780,30 @@ pub fn run(opts: Opts) -> Result<Outcome, String> {
                 let (remote, id, tx2) = (opts.remote.batch(), opts.id.clone(), tx.clone());
                 thread::spawn(move || {
                     let _ = tx2.send((0, Msg::CancelDone(remote.cancel(&id))));
+                });
+            }
+            Action::SendPw => {
+                if let Some(pw) = app.pending_pw.take() {
+                    let remember = app.remember;
+                    let (remote, id, tx2) = (opts.remote.batch(), opts.id.clone(), tx.clone());
+                    thread::spawn(move || {
+                        let mut pw = pw;
+                        let r = remote.send_password(&id, &pw, remember);
+                        pw.clear();
+                        let _ = tx2.send((0, Msg::PwDone(r)));
+                    });
+                }
+            }
+            Action::DenyPw => {
+                let (remote, id) = (opts.remote.batch(), opts.id.clone());
+                thread::spawn(move || {
+                    let _ = remote.deny_password(&id);
+                });
+            }
+            Action::SetAuto(on) => {
+                let (remote, id, tx2) = (opts.remote.batch(), opts.id.clone(), tx.clone());
+                thread::spawn(move || {
+                    let _ = tx2.send((0, Msg::AutoDone(remote.set_auto(&id, on))));
                 });
             }
             Action::Download => {
@@ -784,6 +965,54 @@ mod tests {
         assert_eq!(app.received, 0);
         app.on_msg(2, Msg::Log(b"new\n".to_vec()));
         assert_eq!(app.received, 4);
+    }
+
+    #[test]
+    fn sudo_prompt_captures_keys_and_never_shows_the_password() {
+        let mut app = App::new("s", "h", false);
+        app.on_msg(0, Msg::Ask("[sudo] password for me:".into()));
+        assert_eq!(app.on_key(KeyCode::Char('q'), KeyModifiers::NONE), Action::None); // typed, not "quit"
+        assert_eq!(app.on_key(KeyCode::Char('P'), KeyModifiers::NONE), Action::None); // typed, not auto-pass
+        for c in "w0rd".chars() {
+            app.on_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("sudo password needed") && shown.contains("[sudo] password for me:"));
+        assert!(!shown.contains("qPw0rd") && !shown.contains("w0rd"));
+        assert!(shown.contains("••••••"));
+        assert_eq!(app.on_key(KeyCode::Enter, KeyModifiers::NONE), Action::SendPw);
+        assert_eq!(app.pending_pw.as_deref(), Some("qPw0rd"));
+        assert!(app.ask.is_none() && app.input.is_empty());
+    }
+
+    #[test]
+    fn sudo_prompt_escape_denies_and_ctrl_c_still_detaches() {
+        let mut app = App::new("s", "h", false);
+        app.on_msg(0, Msg::Ask("pw:".into()));
+        app.on_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(app.on_key(KeyCode::Esc, KeyModifiers::NONE), Action::DenyPw);
+        assert!(app.pending_pw.is_none() && app.input.is_empty());
+        app.on_msg(0, Msg::Ask("pw:".into()));
+        assert_eq!(app.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL), Action::Detach);
+        app.on_msg(0, Msg::Ask("pw:".into()));
+        assert_eq!(app.on_key(KeyCode::Enter, KeyModifiers::NONE), Action::DenyPw); // empty = refuse
+    }
+
+    #[test]
+    fn p_toggles_auto_pass_with_confirmation() {
+        let mut app = App::new("s", "h", false);
+        app.state = "running".into();
+        assert_eq!(app.on_key(KeyCode::Char('p'), KeyModifiers::NONE), Action::None);
+        assert!(app.confirm_auto);
+        assert!(screen(&mut app, 140, 20).contains("automatically"));
+        assert_eq!(app.on_key(KeyCode::Char('y'), KeyModifiers::NONE), Action::SetAuto(true));
+        app.on_msg(0, Msg::AutoDone(Ok(true)));
+        assert!(screen(&mut app, 100, 20).contains("auto-pass: ON"));
+        assert_eq!(app.on_key(KeyCode::Char('P'), KeyModifiers::NONE), Action::SetAuto(false));
+        app.on_msg(0, Msg::AutoDone(Ok(false)));
+        app.on_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        assert_eq!(app.on_key(KeyCode::Char('n'), KeyModifiers::NONE), Action::None);
+        assert!(!app.auto);
     }
 
     #[test]

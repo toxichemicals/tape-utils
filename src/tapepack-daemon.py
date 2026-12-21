@@ -16,14 +16,23 @@ A build that is still running is never touched and keeps the cache alive.
     tapepack-daemon.py touch --ttl SECONDS [--pkg NAME]   mark as used, start the sweeper
     tapepack-daemon.py clear                              clear now (tapepack --clear-remote-daemon)
     tapepack-daemon.py serve                              the background sweeper (internal)
+
+It also holds the sudo password for "auto-pass" (the P key in the tapepack TUI), in memory only:
+never written to disk, dropped after PW_TTL idle seconds, on `clear`, or when the daemon exits.
+
+    tapepack-daemon.py pw-set      read a password from stdin and keep it (starts the daemon)
+    tapepack-daemon.py pw-get      print the kept password (used by the build's SUDO_ASKPASS helper)
+    tapepack-daemon.py pw-drop     forget it
 """
 import hashlib
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import warnings
 
@@ -34,6 +43,8 @@ BASE = os.path.join(HOME, "temp", "tapepkg")
 DDIR = os.path.join(BASE, "daemon")
 LEASE = os.path.join(DDIR, "lease.json")
 PIDF = os.path.join(DDIR, "daemon.pid")
+SOCK = os.path.join(DDIR, "pw.sock")
+PW_TTL = float(os.environ.get("TAPEPACK_PW_TTL") or 1800)
 LOG = os.path.join(DDIR, "daemon.log")
 SWEEP = float(os.environ.get("TAPEPACK_DAEMON_SWEEP") or 15)
 DEFAULT_TTL = 3600
@@ -194,6 +205,7 @@ def stop_daemon():
         except OSError:
             pass
     rm(PIDF)
+    rm(SOCK)
 
 
 def ensure_daemon():
@@ -250,6 +262,7 @@ def cmd_touch(argv):
 
 
 def cmd_clear(_argv):
+    pw_request("DROP")
     n, busy = clear_all()
     for sid, _ in busy:
         print("RUNNING %s" % sid)
@@ -261,7 +274,136 @@ def cmd_clear(_argv):
     return 0
 
 
+# ---- the in-memory password cache (auto-pass) -------------------------------------------------
+
+_pw = {"value": None, "used": 0.0}
+_pw_lock = threading.Lock()
+
+
+def pw_request(line, timeout=3.0):
+    """One request to the running daemon over its unix socket; None if nobody answers."""
+    try:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(timeout)
+        c.connect(SOCK)
+        c.sendall(line.encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        c.close()
+        return data.decode().strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def pw_handle(conn):
+    try:
+        conn.settimeout(3.0)
+        data = b""
+        while not data.endswith(b"\n") and len(data) < 8192:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        parts = data.decode().strip().split(" ", 1)
+        cmd = parts[0]
+        with _pw_lock:
+            if cmd == "SET" and len(parts) == 2:
+                _pw["value"] = bytes.fromhex(parts[1]).decode()
+                _pw["used"] = now()
+                reply = "OK"
+            elif cmd == "GET":
+                if _pw["value"] is not None and now() - _pw["used"] >= PW_TTL:
+                    _pw["value"] = None  # idle too long: forget it
+                if _pw["value"] is None:
+                    reply = "NONE"
+                else:
+                    _pw["used"] = now()
+                    reply = "PW " + _pw["value"].encode().hex()
+            elif cmd == "DROP":
+                _pw["value"] = None
+                reply = "OK"
+            else:
+                reply = "ERR"
+        conn.sendall(reply.encode() + b"\n")
+    except (OSError, ValueError, UnicodeError):
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def pw_serve():
+    rm(SOCK)
+    old = os.umask(0o177)
+    try:
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK)
+    except OSError as e:
+        log("password socket unavailable: %s" % e)
+        return
+    finally:
+        os.umask(old)
+    srv.listen(8)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=pw_handle, args=(conn,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def pw_cached():
+    with _pw_lock:
+        if _pw["value"] is not None and now() - _pw["used"] >= PW_TTL:
+            _pw["value"] = None  # idle too long: forget it
+        return _pw["value"] is not None
+
+
+def cmd_pw_set(_argv):
+    value = sys.stdin.read()
+    value = value[:-1] if value.endswith("\n") else value
+    if not value:
+        sys.stderr.write("empty password\n")
+        return 2
+    os.makedirs(DDIR, exist_ok=True)
+    ensure_daemon()
+    for _ in range(50):  # the daemon needs a moment to open its socket
+        if os.path.exists(SOCK) and pw_request("SET " + value.encode().hex()) == "OK":
+            print("OK")
+            return 0
+        time.sleep(0.1)
+    sys.stderr.write("daemon did not accept the password\n")
+    return 1
+
+
+def cmd_pw_get(_argv):
+    r = pw_request("GET")
+    if r and r.startswith("PW "):
+        try:
+            sys.stdout.write(bytes.fromhex(r[3:]).decode() + "\n")
+            return 0
+        except ValueError:
+            pass
+    return 1
+
+
+def cmd_pw_drop(_argv):
+    pw_request("DROP")
+    print("OK")
+    return 0
+
+
 def cmd_serve(_argv):
+    pw_serve()
     while True:
         time.sleep(SWEEP)
         if read_json(PIDF).get("pid") != os.getpid():
@@ -269,7 +411,10 @@ def cmd_serve(_argv):
         lease = read_json(LEASE)
         ttl = lease.get("ttl", DEFAULT_TTL)
         if not isinstance(ttl, (int, float)) or ttl <= 0:
+            if pw_cached():
+                continue  # nothing to sweep, but a password is still being held
             rm(PIDF)
+            rm(SOCK)
             return 0
         if running():
             lease["last_used"] = now()  # a build in progress is use
@@ -283,6 +428,7 @@ def cmd_serve(_argv):
             log("idle for %ds: cleared %d workdirs, %d caches, %d sessions" % (ttl, n["deploy"], n["cache"], n["sessions"]))
             rm(LEASE)
             rm(PIDF)
+            rm(SOCK)
             return 0
 
 
@@ -294,6 +440,12 @@ def main(argv):
         return cmd_clear(argv[2:])
     if cmd == "serve":
         return cmd_serve(argv[2:])
+    if cmd == "pw-set":
+        return cmd_pw_set(argv[2:])
+    if cmd == "pw-get":
+        return cmd_pw_get(argv[2:])
+    if cmd == "pw-drop":
+        return cmd_pw_drop(argv[2:])
     sys.stderr.write(__doc__)
     return 2
 

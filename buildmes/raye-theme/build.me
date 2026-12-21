@@ -1,0 +1,167 @@
+# build.me for https://github.com/toxichemicals/raye-theme
+#
+# Put this file alone in an empty directory and run, from there:
+#     tapepack -d user@debian-host
+# The source is cloned ON the Debian runner (nothing but this file is sent), built with
+# dpkg-buildpackage, and cached for the next run (see tapepack-daemon: one hour idle).
+#
+# What comes back to you:
+#   raye-theme-issues.log   every error / warning line of the build, de-duplicated (ALWAYS, even on failure)
+#   *.deb                   the packages dpkg-buildpackage made (on success)
+#   raye-theme.tar.zst      a small BoxD package holding BUILD-INFO (commit, time, deb checksums)
+# The complete output stays on the runner: tapepack -d user@debian-host --attach
+#
+# The source targets Raye's own archive (changelog "resolute"): the Debian runner needs a recent Plasma 6.x
+# in its archive (testing / unstable) for the Build-Depends to resolve.
+
+name=raye-theme
+exec=inline
+final=dist
+
+dep-on-pkg-apt=dpkg-dev debhelper fakeroot git ca-certificates ccache
+dep-on-command=dpkg-buildpackage dpkg-checkbuilddeps git python3
+
+inscript {
+set -u
+
+# ---- settings ----------------------------------------------------------------------------------
+REPO="https://github.com/toxichemicals/raye-theme.git"
+BRANCH=""          # empty = the repository's default branch
+RUN_TESTS=1        # 0 = DEB_BUILD_OPTIONS=nocheck: skips the test suite and its test-only build deps
+INSTALL_DEPS=1     # 1 = apt-get build-dep missing Build-Depends when we are root or have passwordless sudo
+
+# ---- tapepack provides these on a --deploy run; fall back to local paths otherwise --------------
+: "${TAPEPACK_CACHE:=$PWD/.cache}"
+: "${TAPEPACK_ARTIFACTS:=$PWD/artifacts}"
+mkdir -p "$TAPEPACK_CACHE" "$TAPEPACK_ARTIFACTS"
+
+SRC="$TAPEPACK_CACHE/src"
+FULL="$TAPEPACK_CACHE/build-full.log"
+ISSUES="$TAPEPACK_ARTIFACTS/raye-theme-issues.log"
+
+# ---- the build (all of its output goes through the issue filter below) ---------------------------
+build() {
+  echo "==> raye-theme: source ($REPO)"
+  fresh_clone() { rm -rf "$SRC"; git clone --depth 1 ${BRANCH:+--branch "$BRANCH"} "$REPO" "$SRC"; };
+  if [ -d "$SRC/.git" ]; then
+    echo "    cache hit: updating the cached clone (TAPEPACK_CACHED=${TAPEPACK_CACHED:-0})"
+    git -C "$SRC" remote set-url origin "$REPO" &&
+      git -C "$SRC" fetch --depth 1 origin "${BRANCH:-HEAD}" &&
+      git -C "$SRC" reset --hard FETCH_HEAD &&
+      git -C "$SRC" clean -ffdxq ||
+      { echo "warning: cached clone is unusable, cloning again"; fresh_clone || return 10; }
+  else
+    echo "    cache miss: cloning"
+    fresh_clone || return 10
+  fi
+  cd "$SRC" || return 10
+  echo "    commit: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+
+  export DEB_BUILD_OPTIONS="parallel=$(nproc)"
+  profile=()
+  if [ "$RUN_TESTS" = 0 ]; then
+    DEB_BUILD_OPTIONS="$DEB_BUILD_OPTIONS nocheck"
+    profile=(--build-profiles=nocheck)
+  fi
+
+  # Always run "sudo apt-get build-dep ." (a no-op when everything is already installed).
+  # No terminal here, so sudo is either passwordless (-n) or, under tapepack, answered through the viewer:
+  # tapepack exports TAPEPACK_ASKPASS=1 and a plain `sudo` asks in the TUI (P = auto-enter the password).
+  if [ "$INSTALL_DEPS" = 1 ]; then
+    echo "==> sudo apt-get build-dep ."
+    SUDO=""
+    if [ "$(id -u)" != 0 ]; then
+      if sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      elif [ "${TAPEPACK_ASKPASS:-0}" = 1 ]; then
+        echo "    sudo needs a password: a box opened in the tapepack viewer (press P there to auto-enter it)"
+        SUDO="sudo"
+        sudo -v || { echo "error: sudo was refused or the password was wrong"; return 21; }
+      else
+        echo "error: sudo needs a password on the runner. Make it passwordless for this user, run with a newer tapepack, or run there:"
+        echo "error:   cd $SRC && sudo apt-get build-dep ."
+        return 21
+      fi
+    fi
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get build-dep -y ${profile[@]+"${profile[@]}"} . ||
+      { echo "error: apt-get build-dep failed (is the runner's apt archive new enough?)"; return 20; }
+  fi
+  echo "==> checking Build-Depends"
+  if ! missing=$(dpkg-checkbuilddeps ${profile[@]+"${profile[@]}"} 2>&1); then
+    echo "error: unmet build dependencies: ${missing#dpkg-checkbuilddeps: }"
+    return 22
+  fi
+
+  if command -v ccache >/dev/null 2>&1; then
+    export CCACHE_DIR="$TAPEPACK_CACHE/ccache" CCACHE_MAXSIZE=3G
+    export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+    echo "    ccache on ($CCACHE_DIR)"
+  fi
+
+  rm -f "$TAPEPACK_CACHE"/*.deb "$TAPEPACK_CACHE"/*.buildinfo "$TAPEPACK_CACHE"/*.changes
+  echo "==> dpkg-buildpackage -b -us -uc   (tests: $([ "$RUN_TESTS" = 0 ] && echo off || echo on))"
+  dpkg-buildpackage -b -us -uc
+  rc=$?
+  command -v ccache >/dev/null 2>&1 && ccache -s 2>/dev/null | head -n 8
+  return $rc
+};
+
+# ---- error / warning extraction ------------------------------------------------------------------
+ERR_RE='(^|[^[:alnum:]_])(error|fatal|failed|failure|traceback|undefined reference|segmentation fault)([^[:alnum:]_]|$)|^E: |^E  |^FAILED |\*\*\* |command not found|No such file or directory'
+WARN_RE='(^|[^[:alnum:]_])(warning|deprecated)([^[:alnum:]_]|$)|^W: '
+NOISE_RE='[^0-9]0 (errors?|fail(ed|ures?)|warnings?)|(errors?|fail(ed|ures?)|warnings?)[:=] *0([^0-9]|$)|^[0-9]+:[[:space:]]*(/[^ ]*/)?(ccache|c\+\+|g\+\+|gcc|cc|clang(\+\+)?) .* -c '
+
+# $1 = pattern, $2 = cap. Prints "<line in the full log>: <text>", de-duplicated by text.
+extract() {
+  sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\r//g' "$FULL" |
+    grep -nE -i -e "$1" | grep -vE -i -e "$NOISE_RE" |
+    awk -F: -v cap="$2" '{ t=$0; sub(/^[0-9]+:/, "", t); if (!(t in seen)) { seen[t]=1; n++; if (n<=cap) print $1 ": " t } }
+                         END { if (n>cap) print "... and " (n-cap) " more distinct lines (see the full log)" }'
+};
+
+write_issues() {
+  local rc="$1" errs warns
+  errs=$(extract "$ERR_RE" 300)
+  warns=$(extract "$WARN_RE" 300)
+  {
+    echo "# raye-theme build issues"
+    echo "# result:  $([ "$rc" = 0 ] && echo success || echo "FAILED (exit $rc)")"
+    echo "# commit:  $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "# built:   $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(hostname)   tests: $([ "$RUN_TESTS" = 0 ] && echo off || echo on)"
+    echo "# numbers are lines of the complete build output (tapepack -d <host> --attach shows it)"
+    echo
+    echo "## errors ($(printf '%s' "$errs" | grep -c .))"
+    printf '%s\n' "$errs"
+    echo
+    echo "## warnings ($(printf '%s' "$warns" | grep -c .))"
+    printf '%s\n' "$warns"
+  } > "$ISSUES"
+  echo "==> issue log: $(printf '%s' "$errs" | grep -c .) error line(s), $(printf '%s' "$warns" | grep -c .) warning line(s) -> $(basename "$ISSUES")"
+};
+
+# ---- run ---------------------------------------------------------------------------------------
+HERE="$PWD"
+rm -rf "$HERE/dist"
+build 2>&1 | tee "$FULL"
+rc=${PIPESTATUS[0]}
+write_issues "$rc"
+cd "$HERE" || exit 1
+
+if [ "$rc" = 0 ]; then
+  debs=$(ls "$TAPEPACK_CACHE"/*.deb 2>/dev/null)
+  if [ -z "$debs" ]; then
+    echo "error: dpkg-buildpackage succeeded but produced no .deb files"
+    exit 30
+  fi
+  cp -f $debs "$TAPEPACK_ARTIFACTS/"
+  mkdir -p dist/usr/share/doc/raye-theme-build
+  {
+    echo "raye-theme built by tapepack on $(hostname) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit: $(git -C "$SRC" rev-parse HEAD)"
+    echo
+    ( cd "$TAPEPACK_CACHE" && sha256sum -- *.deb )
+  } > dist/usr/share/doc/raye-theme-build/BUILD-INFO
+  echo "==> $(echo "$debs" | wc -l) package(s): $(for d in $debs; do basename "$d"; done | tr '\n' ' ')"
+fi
+exit "$rc"
+}
