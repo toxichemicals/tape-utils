@@ -5,7 +5,7 @@ dep-on-command=cargo
 dep-on-command=cc
 dep-on-command=tar
 dep-on-command=zstd
-
+dep-on-pkg-apt=zstd,gcc,tar,rustup
 inscript {
   set -e
   cargo build --release

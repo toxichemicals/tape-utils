@@ -2,7 +2,7 @@
 #
 # Put this file alone in an empty directory and run, from there:
 #     tapepack -d user@debian-host
-# The source is cloned ON the Debian runner (nothing but this file is sent), built with
+# The source is cloned ON an Debian runner (nothing but this file is sent), built with
 # dpkg-buildpackage, and cached for the next run (see tapepack-daemon: one hour idle).
 #
 # What comes back to you:
@@ -26,7 +26,7 @@ set -u
 
 # ---- settings ----------------------------------------------------------------------------------
 REPO="https://github.com/toxichemicals/raye-theme.git"
-BRANCH=""          # empty = the repository's default branch
+BRANCH="dev"          # empty = the repository's default branch
 RUN_TESTS=1        # 0 = DEB_BUILD_OPTIONS=nocheck: skips the test suite and its test-only build deps
 INSTALL_DEPS=1     # 1 = apt-get build-dep missing Build-Depends when we are root or have passwordless sudo
 
