@@ -286,6 +286,9 @@ fn attach(args: &Args, remote: &Remote, id: &str, auto_fetch: bool) -> Result<()
                 }
                 Ok(())
             } else {
+                if downloaded {
+                    println!("==> The build's logs (issues, warnings) were downloaded to {}", out_dir.display());
+                }
                 if !tail.is_empty() {
                     println!("---- last output ----");
                     for l in &tail {

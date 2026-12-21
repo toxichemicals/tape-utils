@@ -392,9 +392,13 @@ impl App {
                 return Action::Reconnect;
             }
         }
-        if self.done && self.state == "success" && self.auto_fetch && !self.auto_fetch_started && !self.artifacts.is_empty() {
+        if self.done && self.auto_fetch && !self.auto_fetch_started && !self.artifacts.is_empty() {
             self.auto_fetch_started = true;
-            self.note("Build succeeded; downloading artifacts...");
+            if self.state == "success" {
+                self.note("Build succeeded; downloading artifacts...");
+            } else {
+                self.note("Build did not succeed; downloading its logs...");
+            }
             return Action::Download;
         }
         Action::None
@@ -724,6 +728,15 @@ mod tests {
         assert!(s.contains("p.tar.zst"), "{}", s);
         app.on_msg(0, Msg::DownloadDone(Ok(String::new())));
         assert!(screen(&mut app, 90, 10).contains("downloaded"));
+    }
+
+    #[test]
+    fn failed_build_still_downloads_its_logs() {
+        let mut app = App::new("p-1", "h", true);
+        app.on_msg(0, Msg::State("failed 2".into()));
+        app.on_msg(0, Msg::Artifact(900, "p-issues.log".into()));
+        app.on_msg(0, Msg::Done);
+        assert_eq!(app.tick(), Action::Download);
     }
 
     #[test]

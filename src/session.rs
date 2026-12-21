@@ -239,7 +239,9 @@ cd "$WD" || fail "cannot enter $WD" 1
 CACHE=@CACHE@
 if [ -n "$(ls -A "$CACHE" 2>/dev/null)" ]; then TAPEPACK_CACHED=1; else TAPEPACK_CACHED=0; fi
 mkdir -p "$CACHE" 2>/dev/null
-export TAPEPACK_CACHE="$CACHE" TAPEPACK_CACHED
+# files a build script drops in $TAPEPACK_ARTIFACTS come back with the package (even when the build fails)
+export TAPEPACK_CACHE="$CACHE" TAPEPACK_CACHED TAPEPACK_ARTIFACTS="$SD/artifacts"
+mkdir -p "$TAPEPACK_ARTIFACTS"
 echo "==> [1/3] Executing remote build..."
 sh -c @EXEC@ || fail "build command failed" $?
 echo "==> [2/3] Auto-bundling shared library dependencies remotely..."
@@ -772,6 +774,7 @@ pub fn run_plain(remote: &Remote, id: &str, out_dir: &Path, auto_fetch: bool, fu
     let mut state = String::new();
     let mut done = false;
     let mut last_diag = String::new();
+    let mut has_artifacts = false;
     let mut tail = crate::tui::LogBuf::new();
     let stdout = io::stdout();
     for (_, m) in rx {
@@ -783,6 +786,7 @@ pub fn run_plain(remote: &Remote, id: &str, out_dir: &Path, auto_fetch: bool, fu
                 let _ = o.flush();
             }
             Msg::State(s) => state = s,
+            Msg::Artifact(..) => has_artifacts = true,
             Msg::Done => done = true,
             Msg::Trunc(n) => eprintln!("(skipping the first {} bytes of the log)", n),
             Msg::Diag(d) => last_diag = d,
@@ -800,7 +804,8 @@ pub fn run_plain(remote: &Remote, id: &str, out_dir: &Path, auto_fetch: bool, fu
         ));
     }
     let mut downloaded = false;
-    if state == "success" && auto_fetch {
+    // a failed build still returns whatever its script left in $TAPEPACK_ARTIFACTS (issue logs)
+    if auto_fetch && has_artifacts {
         println!("==> Downloading artifacts to {}...", out_dir.display());
         println!("{}", remote.fetch(id, out_dir)?);
         downloaded = true;
