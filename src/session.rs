@@ -236,6 +236,10 @@ trap 'echo; echo "==> Build cancelled."; write_status cancelled; exit 143' TERM 
 fail() { echo "ERROR: $1"; write_status "failed $2"; exit "$2"; }
 WD=@WD@
 cd "$WD" || fail "cannot enter $WD" 1
+CACHE=@CACHE@
+if [ -n "$(ls -A "$CACHE" 2>/dev/null)" ]; then TAPEPACK_CACHED=1; else TAPEPACK_CACHED=0; fi
+mkdir -p "$CACHE" 2>/dev/null
+export TAPEPACK_CACHE="$CACHE" TAPEPACK_CACHED
 echo "==> [1/3] Executing remote build..."
 sh -c @EXEC@ || fail "build command failed" $?
 echo "==> [2/3] Auto-bundling shared library dependencies remotely..."
@@ -413,10 +417,12 @@ impl Remote {
         let pack = REMOTE_PACK_SCRIPT.replace("@FINAL@", final_dir).replace("@PKG@", pkg);
         let file = format!("{}.tar.zst", pkg);
         let wd = format!("\"$HOME/temp/tapepkg/deploy\"/{}", shell_quote(pkg));
+        let cache = format!("\"$HOME/temp/tapepkg/cache\"/{}", shell_quote(pkg));
         let runner = render(
             RUNNER_TEMPLATE,
             &[
                 ("WD", &wd),
+                ("CACHE", &cache),
                 ("EXEC", &shell_quote(exec_command)),
                 ("BUNDLE", bundle.trim_end()),
                 ("PACK", pack.trim_end()),
@@ -521,6 +527,100 @@ impl Remote {
             return Err(format!("rsync failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// tapepack-daemon (Python, shipped over ssh)
+// ---------------------------------------------------------------------------------------------
+
+/// Sent to the host and run with python3, so the host's architecture does not matter.
+const DAEMON_PY: &str = include_str!("tapepack-daemon.py");
+const DAEMON_DELIM: &str = "TAPEPACK_DAEMON_PY_EOF";
+
+/// How long an unused host cache survives, in minutes.
+pub const DEFAULT_TTL_MIN: u64 = 60;
+
+#[derive(Debug, PartialEq)]
+pub struct DaemonInfo {
+    /// Unix time the cache expires if unused (0 = never).
+    pub expires: u64,
+    /// A previous build's work directory or cache was still there.
+    pub warm: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Cleared {
+    pub workdirs: u32,
+    pub caches: u32,
+    pub sessions: u32,
+    pub running: Vec<String>,
+}
+
+pub fn parse_daemon(stdout: &str) -> Option<DaemonInfo> {
+    stdout.lines().find_map(|l| {
+        let mut p = l.strip_prefix("DAEMON ")?.split_whitespace();
+        Some(DaemonInfo { expires: p.next()?.parse().ok()?, warm: p.next()? == "1" })
+    })
+}
+
+pub fn parse_cleared(stdout: &str) -> Option<Cleared> {
+    let running: Vec<String> = stdout.lines().filter_map(|l| l.strip_prefix("RUNNING ").map(|s| s.trim().to_string())).collect();
+    stdout.lines().find_map(|l| {
+        let mut p = l.strip_prefix("CLEARED ")?.split_whitespace();
+        Some(Cleared {
+            workdirs: p.next()?.parse().ok()?,
+            caches: p.next()?.parse().ok()?,
+            sessions: p.next()?.parse().ok()?,
+            running: running.clone(),
+        })
+    })
+}
+
+impl Remote {
+    /// `sh` script that installs the daemon script (only if it changed) and runs it.
+    pub fn daemon_script(args: &[&str]) -> String {
+        let quoted: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
+        format!(
+            "D=\"$HOME/temp/tapepkg/daemon\"\nmkdir -p \"$D\" || exit 2\n\
+             command -v python3 >/dev/null 2>&1 || {{ echo NOPYTHON; exit 5; }}\n\
+             cat > \"$D/tapepack-daemon.py.new\" <<'{delim}'\n{py}\n{delim}\n\
+             if cmp -s \"$D/tapepack-daemon.py.new\" \"$D/tapepack-daemon.py\" 2>/dev/null; then rm -f \"$D/tapepack-daemon.py.new\"; \
+             else mv -f \"$D/tapepack-daemon.py.new\" \"$D/tapepack-daemon.py\"; fi\n\
+             exec python3 \"$D/tapepack-daemon.py\" {args} </dev/null\n",
+            delim = DAEMON_DELIM,
+            py = DAEMON_PY.trim_end(),
+            args = quoted.join(" ")
+        )
+    }
+
+    fn daemon(&self, args: &[&str]) -> Result<Out, String> {
+        let out = self.run_sh(&Self::daemon_script(args))?;
+        if out.code == 5 || out.stdout.contains("NOPYTHON") {
+            return Err("python3 is not installed on the host".into());
+        }
+        if out.code != 0 {
+            return Err(format!("tapepack-daemon failed (exit {}): {}", out.code, out.stderr.trim()));
+        }
+        Ok(out)
+    }
+
+    /// Marks the host cache as used (starting the daemon if needed) and reports its state.
+    pub fn daemon_touch(&self, pkg: Option<&str>, ttl_secs: u64) -> Result<DaemonInfo, String> {
+        let ttl = ttl_secs.to_string();
+        let mut a = vec!["touch", "--ttl", ttl.as_str()];
+        if let Some(p) = pkg {
+            a.push("--pkg");
+            a.push(p);
+        }
+        let out = self.daemon(&a)?;
+        parse_daemon(&out.stdout).ok_or_else(|| format!("unexpected daemon reply: {}", out.stdout.trim()))
+    }
+
+    /// Clears everything the daemon keeps (running builds are left alone).
+    pub fn daemon_clear(&self) -> Result<Cleared, String> {
+        let out = self.daemon(&["clear"])?;
+        parse_cleared(&out.stdout).ok_or_else(|| format!("unexpected daemon reply: {}", out.stdout.trim()))
     }
 }
 
@@ -788,6 +888,7 @@ mod tests {
             let mut c = Command::new("sh")
                 .arg("-s")
                 .env("HOME", &self.home)
+                .env("TAPEPACK_DAEMON_SWEEP", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -966,6 +1067,64 @@ mod tests {
         assert!(status.is_some(), "follower kept running after its viewer disconnected");
         // clean up the slow build
         let _ = sb.sh(&render(CANCEL_TEMPLATE, &[("PRELUDE", PRELUDE), ("ID", &id)]));
+    }
+
+    #[test]
+    fn daemon_script_is_embedded_safely() {
+        assert!(!DAEMON_PY.lines().any(|l| l == DAEMON_DELIM));
+        assert_eq!(parse_daemon("x\nDAEMON 1700 1\n"), Some(DaemonInfo { expires: 1700, warm: true }));
+        assert_eq!(parse_daemon("DAEMON 0 0"), Some(DaemonInfo { expires: 0, warm: false }));
+        let c = parse_cleared("RUNNING a-1\nCLEARED 2 1 3\n").unwrap();
+        assert_eq!((c.workdirs, c.caches, c.sessions, c.running), (2, 1, 3, vec!["a-1".to_string()]));
+        if have("python3") {
+            let mut p = Command::new("python3").args(["-c", "import sys; compile(sys.stdin.read(), 'd', 'exec')"]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            p.stdin.take().unwrap().write_all(DAEMON_PY.as_bytes()).unwrap();
+            let o = p.wait_with_output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+
+    #[test]
+    fn daemon_clears_the_idle_cache_after_the_ttl() {
+        if !have("python3") {
+            eprintln!("skipping: python3 missing");
+            return;
+        }
+        let sb = Sandbox::new("dexp");
+        let wd = sb.workdir("p");
+        fs::write(wd.join("f"), "cached").unwrap();
+        let o = sb.sh(&Remote::daemon_script(&["touch", "--ttl", "2", "--pkg", "p"]));
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(parse_daemon(&o.stdout).map(|d| d.warm), Some(true), "{}", o.stdout);
+        let pidf = sb.home.join("temp/tapepkg/daemon/daemon.pid");
+        assert!(pidf.is_file());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while (wd.exists() || pidf.exists()) && std::time::Instant::now() < end {
+            thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(!wd.exists(), "work directory should be cleared after the ttl");
+        assert!(!sb.home.join("temp/tapepkg/cache/p").exists());
+        assert!(!pidf.exists(), "daemon should exit after clearing");
+    }
+
+    #[test]
+    fn daemon_clear_spares_running_builds() {
+        if !have("python3") || !have("setsid") {
+            eprintln!("skipping: python3/setsid missing");
+            return;
+        }
+        let sb = Sandbox::new("dclear");
+        let wd = sb.workdir("p");
+        let id = session_id(&sb.start("p", "sleep 30"));
+        let o = sb.sh(&Remote::daemon_script(&["clear"]));
+        assert!(o.stdout.contains(&format!("RUNNING {}", id)), "{} {}", o.stdout, o.stderr);
+        assert!(wd.exists(), "a running build keeps its work directory");
+        sb.sh(&render(CANCEL_TEMPLATE, &[("PRELUDE", PRELUDE), ("ID", &id)]));
+        sb.wait_state(&id, &|s| s != "running", 10);
+        let o = sb.sh(&Remote::daemon_script(&["clear"]));
+        assert!(o.stdout.contains("CLEARED"), "{}", o.stdout);
+        assert!(!wd.exists());
+        assert!(fs::read_dir(sb.home.join("temp/tapepkg/sessions")).unwrap().next().is_none());
     }
 
     #[test]

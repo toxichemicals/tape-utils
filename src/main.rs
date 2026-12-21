@@ -48,6 +48,16 @@ Detachable deploys (--deploy):
       --no-tui        Follow the build with plain output instead of the TUI
       --full-log      When attaching, replay the whole log (default: the last 512 KiB)
       --foreground    Old behaviour: build inside the ssh connection (no session, no detach)
+
+Remote cache (tapepack-daemon):
+  --deploy ships a small Python script (tapepack-daemon) to the host and runs it there, so the host's
+  architecture doesn't matter. It keeps the work directory, the cache ($TAPEPACK_CACHE; $TAPEPACK_CACHED
+  is 1 when it already has content) and finished sessions while you keep using them, and clears them
+  after an hour without use. Running builds are never cleared. build.me is always re-transferred.
+
+      --clear-remote-daemon HOST  Clear the host's cache and sessions now (use -p for the ssh port)
+      --daemon-ttl MIN            Minutes of inactivity before the host clears (default 60, 0 = never)
+      --no-daemon                 Don't use the daemon (needs no python3 on the host)
   -t, --tty           Like --foreground, with a terminal so sudo on the builder can prompt
 
 build.me directives:
@@ -76,6 +86,9 @@ struct Args {
     cancel: Option<String>,
     list: bool,
     out: String,
+    no_daemon: bool,
+    daemon_ttl: u64,
+    clear_daemon: Option<String>,
 }
 
 /// Value for an option whose argument is optional: `--opt=v`, `--opt v`, or nothing.
@@ -106,6 +119,9 @@ fn parse_args() -> Args {
         cancel: None,
         list: false,
         out: ".".into(),
+        no_daemon: false,
+        daemon_ttl: session::DEFAULT_TTL_MIN,
+        clear_daemon: None,
     };
     let mut it = env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
@@ -129,6 +145,14 @@ fn parse_args() -> Args {
                     "-f" | "--file" => a.file = value("--file"),
                     "-o" | "--out" => a.out = value("--out"),
                     "--cancel" => a.cancel = Some(value("--cancel")),
+                    "--clear-remote-daemon" => a.clear_daemon = Some(value("--clear-remote-daemon")),
+                    "--daemon-ttl" => {
+                        a.daemon_ttl = value("--daemon-ttl").parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("Error: --daemon-ttl needs a number of minutes");
+                            exit(2)
+                        })
+                    }
+                    "--no-daemon" => a.no_daemon = true,
                     "--skip-deps" => a.skip_deps = true,
                     "-y" | "--yes" => a.install = deps::InstallMode::Yes,
                     "--no-install" => a.install = deps::InstallMode::No,
@@ -170,6 +194,26 @@ fn local_pkg_hint(args: &Args) -> Option<String> {
     })
 }
 
+/// Marks the host cache as used (best effort: attach/fetch must work without python3 too).
+fn touch_daemon(args: &Args, remote: &Remote, pkg: Option<&str>) {
+    if !args.no_daemon {
+        let _ = remote.daemon_touch(pkg, args.daemon_ttl * 60);
+    }
+}
+
+fn clear_remote_daemon(args: &Args, host: &str) -> Result<(), String> {
+    let remote = Remote::new(host, args.port.as_deref())?;
+    let c = remote.daemon_clear()?;
+    println!(
+        "==> Cleared {} work dir(s), {} cache dir(s) and {} session(s) on {}.",
+        c.workdirs, c.caches, c.sessions, remote.host
+    );
+    for id in &c.running {
+        println!("    Left running build alone: {} (cancel with: tapepack {} --cancel {})", id, remote.flags(), id);
+    }
+    Ok(())
+}
+
 fn is_session_command(args: &Args) -> bool {
     args.list || args.attach.is_some() || args.fetch.is_some() || args.cancel.is_some()
 }
@@ -196,12 +240,14 @@ fn session_command(args: &Args) -> Result<(), String> {
         return Ok(());
     }
     if let Some(which) = &args.fetch {
+        touch_daemon(args, &remote, None);
         let id = remote.resolve(which, hint.as_deref())?;
         println!("==> Downloading artifacts of {} to {}...", id, args.out);
         println!("{}", remote.fetch(&id, Path::new(&args.out))?);
         return Ok(());
     }
     if let Some(which) = &args.attach {
+        touch_daemon(args, &remote, None);
         let id = remote.resolve(which, hint.as_deref())?;
         return attach(args, &remote, &id, false);
     }
@@ -258,6 +304,9 @@ fn attach(args: &Args, remote: &Remote, id: &str, auto_fetch: bool) -> Result<()
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    if let Some(host) = &args.clear_daemon {
+        return clear_remote_daemon(args, host);
+    }
     if is_session_command(args) {
         return session_command(args);
     }
@@ -360,6 +409,20 @@ fn deploy_detached(
 ) -> Result<(), String> {
     println!("==> [1/4] Preparing remote deployment path on {}...", remote.host);
     remote.ensure_idle(pkg_name)?;
+    if !args.no_daemon {
+        match remote.daemon_touch(Some(pkg_name), args.daemon_ttl * 60) {
+            Ok(d) => println!(
+                "    tapepack-daemon: {}; {}",
+                if d.warm { "warm cache from an earlier build (set up once, reused)" } else { "cold start" },
+                if args.daemon_ttl == 0 {
+                    "kept until --clear-remote-daemon".to_string()
+                } else {
+                    format!("cleared after {} min without use", args.daemon_ttl)
+                }
+            ),
+            Err(e) => eprintln!("    (tapepack-daemon unavailable: {}; continuing without cache expiry)", e),
+        }
+    }
     remote.mkdir_workdir(pkg_name)?;
 
     println!("==> [2/4] Syncing package directory via rsync...");
@@ -374,6 +437,19 @@ fn deploy_detached(
             "--exclude".into(),
             "target".into(),
             "./".into(),
+            format!("{}:{}/", remote.host, session::remote_workdir_rel(pkg_name)),
+        ],
+    )?;
+
+    // the build file always goes over, even when rsync's size/mtime check would skip it
+    run_args(
+        "rsync",
+        &[
+            "-az".into(),
+            "--checksum".into(),
+            "-e".into(),
+            remote.rsh(),
+            args.file.clone(),
             format!("{}:{}/", remote.host, session::remote_workdir_rel(pkg_name)),
         ],
     )?;
