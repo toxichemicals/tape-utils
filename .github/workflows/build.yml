@@ -12,13 +12,21 @@ permissions:
 
 jobs:
   test:
-    name: Test (Ubuntu)
+    name: Test and compile both tools (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
+      - name: Install Crystal toolchain
+        run: sudo apt-get update && sudo apt-get install -y crystal shards libsqlite3-dev
+      - run: cargo test --manifest-path tapepack/Cargo.toml
+      - run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tape-utils-tools
+          path: builds/*
+          if-no-files-found: error
 
   ubuntu-deb:
     name: Debian/Ubuntu .deb
@@ -31,6 +39,8 @@ jobs:
         run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install Crystal toolchain
+        run: sudo apt-get update && sudo apt-get install -y crystal shards libsqlite3-dev
       - run: scripts/package.sh deb
       - uses: actions/upload-artifact@v4
         with:
@@ -75,9 +85,9 @@ jobs:
         run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install zstd
-        run: sudo apt-get update && sudo apt-get install -y zstd
-      # tapepack builds itself using build.me
+      - name: Install toolchains
+        run: sudo apt-get update && sudo apt-get install -y zstd crystal shards libsqlite3-dev
+      # Root build.me builds both tape and tapepack through build.sh.
       - run: scripts/package.sh boxd
       - uses: actions/upload-artifact@v4
         with:

@@ -1,15 +1,12 @@
-name=tapepack
+name=tape-utils
 exec=inline
 final=dist
-dep-on-command=cargo
-dep-on-command=cc
-dep-on-command=tar
-dep-on-command=zstd
-dep-on-pkg-apt=zstd,gcc,tar
+dep-on-command=cargo crystal shards tar zstd
 inscript {
   set -e
-  cargo build --release
+  ./build.sh
   rm -rf dist
   mkdir -p dist/usr/bin
-  install -m755 target/release/tapepack dist/usr/bin/tapepack
+  install -m755 builds/tape dist/usr/bin/tape
+  install -m755 builds/tapepack dist/usr/bin/tapepack
 }

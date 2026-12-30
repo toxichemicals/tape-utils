@@ -5,12 +5,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' tapepack/Cargo.toml | head -n1)"
 WHAT="${1:-all}"
 mkdir -p out
 
 build_release() {
-  [ -x target/release/tapepack ] || cargo build --release
+  [ -x builds/tape ] && [ -x tapepack/target/release/tapepack ] || ./build.sh
 }
 
 pkg_deb() {
@@ -20,7 +20,8 @@ pkg_deb() {
   local stage="$ROOT/out/deb-stage"
   rm -rf "$stage"
   mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/doc/tapepack"
-  install -m755 target/release/tapepack "$stage/usr/bin/tapepack"
+  install -m755 tapepack/target/release/tapepack "$stage/usr/bin/tapepack"
+  install -m755 builds/tape "$stage/usr/bin/tape"
   install -m644 README.md "$stage/usr/share/doc/tapepack/README.md"
   sed -e "s/@VERSION@/$VERSION/" -e "s/@ARCH@/$arch/" packaging/debian/control.in > "$stage/DEBIAN/control"
   dpkg-deb --root-owner-group --build "$stage" "out/tapepack_${VERSION}_${arch}.deb"
@@ -39,7 +40,7 @@ pkg_boxd() {
   # Dogfood: tapepack builds tapepack. Uses the in-tree build if no installed tapepack exists.
   build_release
   local tp="tapepack"
-  command -v tapepack >/dev/null || tp="$ROOT/target/release/tapepack"
+  command -v tapepack >/dev/null || tp="$ROOT/tapepack/target/release/tapepack"
   "$tp"
   # build.me sets name=tapepack; fall back to the directory name if name= isn't honoured
   local produced="tapepack.tar.zst"

@@ -1,5 +1,7 @@
 /target
 /dist
 /out
+**/target
 .tape_*.sh
 *.tar.zst
+/builds/
