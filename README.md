@@ -7,7 +7,7 @@
 
 ## Build both tools
 
-You need Rust/Cargo, and the usual package utilities (`tar` and `zstd`). Run:
+You need Rust/Cargo, Crystal, Shards, and the usual package utilities (`tar` and `zstd`). Run:
 
 ```sh
 ./build.sh
