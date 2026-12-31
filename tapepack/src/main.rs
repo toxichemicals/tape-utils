@@ -74,8 +74,12 @@ build.me directives:
   dep-on-pkg-apt=<pkgs>      required apt/dpkg packages (checked on Debian-family hosts)
   dep-on-pkg-pacman=<pkgs>   required pacman packages (checked on Arch-family hosts)
   dep-on-command=<cmds>      commands that must exist on PATH
+  additional-files-to-transfer=<path> [=> <remote-path>]
+                              copy an extra local file before a --deploy build (repeatable)
   inscript { ... }           inline build script
 ";
+
+type AdditionalFile = (PathBuf, String);
 
 struct Args {
     deploy: Option<String>,
@@ -221,6 +225,124 @@ fn clear_remote_daemon(args: &Args, host: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let first = value.as_bytes()[0];
+        let last = value.as_bytes()[value.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+fn remote_relative_path(value: &str) -> Result<String, String> {
+    let path = Path::new(value);
+    if value.is_empty() || path.is_absolute() {
+        return Err(format!("additional file destination must be a relative path: {}", value));
+    }
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => {
+                let name = name.to_str().ok_or("remote file paths must be UTF-8")?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                {
+                    return Err(format!(
+                        "remote file path components may contain only letters, numbers, '.', '_' and '-': {}",
+                        value
+                    ));
+                }
+                parts.push(name);
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("unsafe remote file destination: {}", value)),
+        }
+    }
+    if parts.is_empty() {
+        return Err("additional file destination cannot be empty".into());
+    }
+    Ok(parts.join("/"))
+}
+
+fn resolve_additional_files(cfg: &BuildConfig, package_dir: &Path) -> Result<Vec<AdditionalFile>, String> {
+    let mut files = Vec::new();
+    for spec in &cfg.additional_files {
+        let (source_text, destination_text) = match spec.split_once("=>") {
+            Some((source, destination)) => (unquote(source), Some(unquote(destination))),
+            None => (unquote(spec), None),
+        };
+        let source = PathBuf::from(source_text);
+        let source = if source.is_absolute() { source } else { package_dir.join(source) };
+        let source = source
+            .canonicalize()
+            .map_err(|e| format!("additional transfer source '{}' cannot be read: {}", source.display(), e))?;
+        if !source.is_file() {
+            return Err(format!("additional transfer source is not a regular file: {}", source.display()));
+        }
+
+        let destination = if let Some(destination) = destination_text {
+            remote_relative_path(destination)?
+        } else {
+            let raw = Path::new(source_text);
+            let safe_relative = !raw.is_absolute()
+                && raw.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir));
+            if safe_relative {
+                remote_relative_path(raw.to_string_lossy().as_ref())?
+            } else {
+                let filename = source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| format!("cannot determine filename for {}", source.display()))?;
+                remote_relative_path(&format!("additional/{}", filename))?
+            }
+        };
+        files.push((source, destination));
+    }
+    Ok(files)
+}
+
+fn sync_additional_files(remote: &Remote, pkg_name: &str, files: &[AdditionalFile]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    println!("==> Syncing {} additional file(s) via rsync...", files.len());
+    for (source, destination) in files {
+        let wd = format!("\"$HOME/temp/tapepkg/deploy\"/{}", shell_quote(pkg_name));
+        let parent = Path::new(destination).parent().unwrap_or_else(|| Path::new(""));
+        let parent_suffix = parent
+            .components()
+            .filter_map(|part| part.as_os_str().to_str())
+            .map(shell_quote)
+            .collect::<Vec<_>>()
+            .join("/");
+        let remote_parent = if parent_suffix.is_empty() {
+            wd
+        } else {
+            format!("{}/{}", wd, parent_suffix)
+        };
+        let out = remote.run_sh(&format!("mkdir -p -- {}\n", remote_parent))?;
+        if out.code != 0 {
+            return Err(format!("could not prepare remote path for {}: {}", destination, out.stderr.trim()));
+        }
+        run_args(
+            "rsync",
+            &[
+                "-avz".into(),
+                "-e".into(),
+                remote.rsh(),
+                source.to_string_lossy().into_owned(),
+                format!("{}:~/temp/tapepkg/deploy/{}/{}", remote.host, pkg_name, destination),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn is_session_command(args: &Args) -> bool {
     args.list || args.attach.is_some() || args.fetch.is_some() || args.cancel.is_some()
 }
@@ -338,6 +460,11 @@ fn run(args: &Args) -> Result<(), String> {
         Some(_) => Some(remote_for(args)?),
         None => None,
     };
+    let extra_files = if remote.is_some() {
+        resolve_additional_files(&cfg, &current)?
+    } else {
+        Vec::new()
+    };
 
     if !args.skip_deps && deps::has_deps(&cfg) {
         let target = match &args.deploy {
@@ -360,11 +487,11 @@ fn run(args: &Args) -> Result<(), String> {
     };
 
     match (&args.deploy, &remote) {
-        (Some(host), Some(remote)) => {
+        (Some(_host), Some(remote)) => {
             if args.tty || args.foreground {
-                deploy_build(args, host, &pkg_name, &cfg, &exec_command)
+                deploy_build(args, remote, &pkg_name, &cfg, &exec_command, &extra_files)
             } else {
-                deploy_detached(args, remote, &pkg_name, &cfg, &exec_command)
+                deploy_detached(args, remote, &pkg_name, &cfg, &exec_command, &extra_files)
             }
         }
         _ => local_build(&current, &pkg_name, &cfg, &exec_command),
@@ -416,6 +543,7 @@ fn deploy_detached(
     pkg_name: &str,
     cfg: &BuildConfig,
     exec_command: &str,
+    extra_files: &[AdditionalFile],
 ) -> Result<(), String> {
     println!("==> [1/4] Preparing remote deployment path on {}...", remote.host);
     remote.ensure_idle(pkg_name)?;
@@ -450,6 +578,7 @@ fn deploy_detached(
             format!("{}:{}/", remote.host, session::remote_workdir_rel(pkg_name)),
         ],
     )?;
+    sync_additional_files(remote, pkg_name, extra_files)?;
 
     // the build file always goes over, even when rsync's size/mtime check would skip it
     run_args(
@@ -476,11 +605,13 @@ fn deploy_detached(
 /// Old behaviour (`--foreground` / `-t`): everything runs inside the ssh connection.
 fn deploy_build(
     args: &Args,
-    host: &str,
+    remote: &Remote,
     pkg_name: &str,
     cfg: &BuildConfig,
     exec_command: &str,
+    extra_files: &[AdditionalFile],
 ) -> Result<(), String> {
+    let host = &remote.host;
     let port_ssh = args.port.as_ref().map(|p| format!("-p {}", p)).unwrap_or_default();
     let port_rsync = args
         .port
@@ -497,6 +628,7 @@ fn deploy_build(
         "rsync -avz{} --exclude '.git' --exclude 'target' ./ {}:{}/",
         port_rsync, host, remote_path
     ))?;
+    sync_additional_files(remote, pkg_name, extra_files)?;
 
     println!("==> [3/5] Executing remote build...");
     let remote_build = format!("cd {} && {}", remote_path, exec_command);

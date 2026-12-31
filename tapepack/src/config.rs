@@ -8,6 +8,7 @@ use std::fs;
 ///   dep-on-pkg-apt=<pkg> [pkg...]      (space or comma separated, repeatable)
 ///   dep-on-pkg-pacman=<pkg> [pkg...]
 ///   dep-on-command=<cmd> [cmd...]
+///   additional-files-to-transfer=<local-path> [=> <remote-relative-path>]
 ///   inscript { ... }
 #[derive(Debug, Clone)]
 pub struct BuildConfig {
@@ -19,6 +20,8 @@ pub struct BuildConfig {
     pub dep_apt: Vec<String>,
     pub dep_pacman: Vec<String>,
     pub dep_commands: Vec<String>,
+    /// Extra local files copied into the remote work directory before a deploy build.
+    pub additional_files: Vec<String>,
 }
 
 impl Default for BuildConfig {
@@ -31,6 +34,7 @@ impl Default for BuildConfig {
             dep_apt: vec![],
             dep_pacman: vec![],
             dep_commands: vec![],
+            additional_files: vec![],
         }
     }
 }
@@ -84,6 +88,10 @@ impl BuildConfig {
                 cfg.dep_pacman.extend(split_list(v));
             } else if let Some(v) = stripped.strip_prefix("dep-on-command=") {
                 cfg.dep_commands.extend(split_list(v));
+            } else if let Some(v) = stripped.strip_prefix("additional-files-to-transfer=") {
+                if !v.trim().is_empty() {
+                    cfg.additional_files.push(v.trim().to_string());
+                }
             } else if stripped.starts_with("inscript") && stripped.contains('{') {
                 let rest = stripped.splitn(2, '{').nth(1).unwrap_or("").trim();
                 if let Some(body) = rest.strip_suffix('}') {

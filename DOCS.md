@@ -32,6 +32,7 @@ The `build.me` keys are:
 - `final`: output directory that becomes the package root.
 - `dep-on-pkg-apt` and `dep-on-pkg-pacman`: host packages to verify on matching systems.
 - `dep-on-command`: commands that must be available.
+- `additional-files-to-transfer`: extra local files copied to the remote package directory before a `--deploy` build. Source paths are relative to the package directory or absolute. Repeat the key for each file. Use `source => destination` to pick a relative path the build script can read on the remote host. Without a destination, project-relative files keep their path; files outside the package directory go under `additional/` by basename.
 
 Dependency lists accept spaces or commas, and keys may be repeated. Missing package dependencies can be offered for install by tapepack; missing commands must be installed by the user.
 
@@ -64,6 +65,14 @@ Common options include:
 - `-t`: use an attached terminal for remote builds.
 
 On remote builds, apt/pacman/command checks happen on the build host. The detached TUI can prompt for sudo; `P` toggles automatic reuse of the password in memory, and `--clear-remote-daemon` clears the remote helper. Do not use auto-pass without the daemon.
+
+For example, a local signing key outside the package directory can be sent explicitly:
+
+```text
+additional-files-to-transfer=/home/me/keys/signing.key => credentials/signing.key
+```
+
+The `inscript` block can then read `credentials/signing.key` on the remote build host. Additional destinations must stay inside the remote package directory and use letters, numbers, `.`, `_`, or `-` in each path component.
 
 ## Development and CI
 

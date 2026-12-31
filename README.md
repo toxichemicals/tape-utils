@@ -41,6 +41,6 @@ inscript {
 }
 ```
 
-`dep-on-pkg-apt`, `dep-on-pkg-pacman`, and `dep-on-command` declare dependencies to check before the build. `tapepack --deploy user@host` runs a build on a remote Linux host; `-f other.me` selects another build file.
+`dep-on-pkg-apt`, `dep-on-pkg-pacman`, and `dep-on-command` declare dependencies to check before the build. `tapepack --deploy user@host` runs a build on a remote Linux host; `-f other.me` selects another build file. `additional-files-to-transfer` in `build.me` sends extra local files with an SSH deploy.
 
 More details about build files, deploy mode, and the remote sudo prompt are in [DOCS.md](DOCS.md).
