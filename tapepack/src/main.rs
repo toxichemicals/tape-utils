@@ -631,7 +631,7 @@ fn deploy_build(
     sync_additional_files(remote, pkg_name, extra_files)?;
 
     println!("==> [3/5] Executing remote build...");
-    let remote_build = format!("cd {} && {}", remote_path, exec_command);
+    let remote_build = format!("cd {} && TAPEPACK_DEPLOY=1 {}", remote_path, exec_command);
     let tty = if args.tty { "-t" } else { "" };
     run_cmd(&format!("ssh {} {} {} {}", tty, port_ssh, host, shell_quote(&remote_build)))?;
 

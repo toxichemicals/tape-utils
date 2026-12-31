@@ -298,7 +298,7 @@ CACHE=@CACHE@
 if [ -n "$(ls -A "$CACHE" 2>/dev/null)" ]; then TAPEPACK_CACHED=1; else TAPEPACK_CACHED=0; fi
 mkdir -p "$CACHE" 2>/dev/null
 # files a build script drops in $TAPEPACK_ARTIFACTS come back with the package (even when the build fails)
-export TAPEPACK_CACHE="$CACHE" TAPEPACK_CACHED TAPEPACK_ARTIFACTS="$SD/artifacts"
+export TAPEPACK_CACHE="$CACHE" TAPEPACK_CACHED TAPEPACK_ARTIFACTS="$SD/artifacts" TAPEPACK_DEPLOY=1
 mkdir -p "$TAPEPACK_ARTIFACTS"
 echo "==> [1/3] Executing remote build..."
 sh -c @EXEC@ || fail "build command failed" $?
