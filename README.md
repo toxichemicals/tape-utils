@@ -13,17 +13,17 @@ You need Rust/Cargo, Crystal, Shards, and the usual package utilities (`tar` and
 ./build.sh
 ```
 
-The script does not need `tapepack` installed. It builds the Rust `tapepack` from `tapepack/`, builds the Crystal `tape` from `tape/`, and places both executables in the gitignored `builds/` directory.
+The script does not need `tapepack` installed. It builds the Rust `tapepack` from `tapepack/`, builds the Crystal `tape` from `tape/`, and places both executables in the gitignored `builds/` directory. CI publishes the Linux x86_64 `tape` executable as a separate release asset.
 
-## Package both tools
+## Package tapepack
 
-The root `build.me` packages both executables together. If `tapepack` is already installed:
+The root `build.me` packages the `tapepack` builder only. If `tapepack` is already installed:
 
 ```sh
 tapepack
 ```
 
-For a BoxD package, install the resulting `tape-utils.tar.zst` with `tape -l tape-utils.tar.zst`.
+For a BoxD package, install the resulting `tape-utils.tar.zst` with `tape -l tape-utils.tar.zst`. Build and install the separate `tape` package manager manually with `./build.sh` and `./builds/tape`.
 
 ## Use the tools
 

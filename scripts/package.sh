@@ -21,7 +21,6 @@ pkg_deb() {
   rm -rf "$stage"
   mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/doc/tapepack"
   install -m755 tapepack/target/release/tapepack "$stage/usr/bin/tapepack"
-  install -m755 builds/tape "$stage/usr/bin/tape"
   install -m644 README.md "$stage/usr/share/doc/tapepack/README.md"
   sed -e "s/@VERSION@/$VERSION/" -e "s/@ARCH@/$arch/" packaging/debian/control.in > "$stage/DEBIAN/control"
   dpkg-deb --root-owner-group --build "$stage" "out/tapepack_${VERSION}_${arch}.deb"

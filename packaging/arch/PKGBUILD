@@ -9,7 +9,7 @@ license=('MIT')
 depends=('glibc' 'gcc-libs' 'tar' 'zstd')
 optdepends=('rsync: --deploy remote builds'
             'openssh: --deploy remote builds')
-makedepends=('cargo' 'crystal' 'shards' 'sqlite')
+makedepends=('cargo')
 options=('!debug')
 
 _srcdir="$startdir/../.."
@@ -18,11 +18,9 @@ build() {
   cd "$_srcdir"
   cargo build --release --locked --manifest-path "$_srcdir/tapepack/Cargo.toml" --target-dir "$srcdir/target" 2>/dev/null \
     || cargo build --release --manifest-path "$_srcdir/tapepack/Cargo.toml" --target-dir "$srcdir/target"
-  (cd "$_srcdir/tape" && shards install && crystal build --release tape.cr -o "$srcdir/tape")
 }
 
 package() {
   install -Dm755 "$srcdir/target/release/tapepack" "$pkgdir/usr/bin/tapepack"
-  install -Dm755 "$srcdir/tape" "$pkgdir/usr/bin/tape"
   install -Dm644 "$_srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

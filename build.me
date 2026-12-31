@@ -1,12 +1,11 @@
 name=tape-utils
 exec=inline
 final=dist
-dep-on-command=cargo crystal shards tar zstd
+dep-on-command=cargo tar zstd
 inscript {
   set -e
-  ./build.sh
+  cargo build --release --locked --manifest-path tapepack/Cargo.toml
   rm -rf dist
   mkdir -p dist/usr/bin
-  install -m755 builds/tape dist/usr/bin/tape
-  install -m755 builds/tapepack dist/usr/bin/tapepack
+  install -m755 tapepack/target/release/tapepack dist/usr/bin/tapepack
 }

@@ -23,7 +23,7 @@ For `tape`, install Crystal, Shards, and SQLite development libraries. For `tape
 
 ## Build a package with tapepack
 
-The repository root `build.me` defines a package containing both executables. From the repository root, run the installed `tapepack` command. Its `inscript` runs `./build.sh`, then stages the binaries under `dist/usr/bin`.
+The repository root `build.me` defines a package containing `tapepack` only. From the repository root, run the installed `tapepack` command. Its `inscript` compiles the Rust builder and stages it under `dist/usr/bin`. Build and install the separate Crystal `tape` package manager manually with `./build.sh` and `./builds/tape`.
 
 The `build.me` keys are:
 
